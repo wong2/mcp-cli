@@ -25,6 +25,7 @@ const cli = meow(
     --compact, -t   Truncate primitive descriptions to single line (max 100 chars)
     --url           Streamable HTTP endpoint
     --sse           SSE endpoint
+    --timeout       Request timeout in milliseconds
     --args          JSON arguments for tools and prompts (non-interactive mode)
 `,
   {
@@ -42,6 +43,9 @@ const cli = meow(
         type: 'boolean',
         shortFlag: 't',
       },
+      timeout: {
+        type: 'number',
+      },
       args: {
         type: 'string',
       },
@@ -49,7 +53,12 @@ const cli = meow(
   },
 )
 
-const options = { compact: cli.flags.compact }
+if (cli.flags.timeout !== undefined && (!Number.isFinite(cli.flags.timeout) || cli.flags.timeout <= 0)) {
+  console.error('Invalid --timeout value: must be a positive number of milliseconds')
+  process.exit(1)
+}
+
+const options = { compact: cli.flags.compact, timeout: cli.flags.timeout }
 
 if (cli.input[0] === 'purge') {
   purge()
@@ -60,7 +69,7 @@ if (cli.input[0] === 'purge') {
   // Non-interactive mode: mcp-cli [--config config.json] <command> <server-name>:<target> [--args '{}']
   const [command, serverTarget] = cli.input
   const [serverName, target] = serverTarget.split(':')
-  await runWithConfigNonInteractive(cli.flags.config, serverName, command, target, cli.flags.args)
+  await runWithConfigNonInteractive(cli.flags.config, serverName, command, target, cli.flags.args, options)
 } else if (cli.input.length > 0) {
   const [command, ...args] = cli.input
   await runWithCommand(command, args, cli.flags.passEnv ? process.env : undefined, options)

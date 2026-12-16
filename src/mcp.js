@@ -24,6 +24,57 @@ import {
   readPromptArgumentInputs,
 } from './utils.js'
 
+export function resolveRequestOptions(options = {}, serverConfig = {}) {
+  const timeout = options.timeout ?? serverConfig.timeout
+  if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0) {
+    return { timeout }
+  }
+  return undefined
+}
+
+export function createTransportFromConfig(serverConfig, authProvider) {
+  if (!serverConfig || typeof serverConfig !== 'object') {
+    throw new Error('Invalid server config: expected an object')
+  }
+
+  if (serverConfig.url) {
+    const parsedUrl = new URL(serverConfig.url)
+    const transportType = String(serverConfig.type ?? serverConfig.transport ?? '')
+      .trim()
+      .toLowerCase()
+    const transportOptions = {}
+    if (authProvider) {
+      transportOptions.authProvider = authProvider
+    }
+    if (serverConfig.headers && typeof serverConfig.headers === 'object' && !isEmpty(serverConfig.headers)) {
+      transportOptions.requestInit = { headers: serverConfig.headers }
+    }
+
+    if (
+      transportType === 'sse' ||
+      (!transportType && parsedUrl.pathname.replace(/\/+$/, '').endsWith('/sse'))
+    ) {
+      return new SSEClientTransport(parsedUrl, transportOptions)
+    }
+
+    if (!transportType || transportType === 'http' || transportType === 'streamable-http' || transportType === 'streamablehttp') {
+      return new StreamableHTTPClientTransport(parsedUrl, transportOptions)
+    }
+
+    throw new Error(`Unsupported transport type in server config: '${transportType}'`)
+  }
+
+  if (serverConfig.command) {
+    const stdioConfig = { ...serverConfig }
+    if (stdioConfig.env) {
+      stdioConfig.env = { ...stdioConfig.env, PATH: process.env.PATH }
+    }
+    return new StdioClientTransport(stdioConfig)
+  }
+
+  throw new Error('Invalid server config: expected either "command" or "url"')
+}
+
 async function createClient() {
   const client = new Client({ name: 'mcp-cli', version: '1.0.0' }, { capabilities: {} })
   client.setNotificationHandler(LoggingMessageNotificationSchema, (notification) => {
@@ -32,18 +83,18 @@ async function createClient() {
   return client
 }
 
-async function listPrimitives(client) {
+async function listPrimitives(client, requestOptions) {
   const capabilities = client.getServerCapabilities()
   const primitives = []
   const promises = []
   if (capabilities.resources) {
     promises.push(
-      client.listResources().then(({ resources }) => {
+      client.listResources(undefined, requestOptions).then(({ resources }) => {
         resources.forEach((item) => primitives.push({ type: 'resource', value: item }))
       }),
     )
     promises.push(
-      client.listResourceTemplates().then(({ resourceTemplates }) => {
+      client.listResourceTemplates(undefined, requestOptions).then(({ resourceTemplates }) => {
         resourceTemplates.forEach((item) =>
           primitives.push({
             type: 'resource-template',
@@ -55,14 +106,14 @@ async function listPrimitives(client) {
   }
   if (capabilities.tools) {
     promises.push(
-      client.listTools().then(({ tools }) => {
+      client.listTools(undefined, requestOptions).then(({ tools }) => {
         tools.forEach((item) => primitives.push({ type: 'tool', value: item }))
       }),
     )
   }
   if (capabilities.prompts) {
     promises.push(
-      client.listPrompts().then(({ prompts }) => {
+      client.listPrompts(undefined, requestOptions).then(({ prompts }) => {
         prompts.forEach((item) => primitives.push({ type: 'prompt', value: item }))
       }),
     )
@@ -73,17 +124,18 @@ async function listPrimitives(client) {
 
 async function connectServer(transport, options = {}) {
   const spinner = createSpinner('Connecting to server...')
+  const requestOptions = resolveRequestOptions(options)
 
   let client
   try {
     client = await createClient()
-    await client.connect(transport)
+    await client.connect(transport, requestOptions)
   } catch (err) {
     spinner.stop()
     throw err
   }
 
-  const primitives = await listPrimitives(client)
+  const primitives = await listPrimitives(client, requestOptions)
   spinner.success(`Connected, server capabilities: ${Object.keys(client.getServerCapabilities()).join(', ')}`)
 
   while (true) {
@@ -110,7 +162,7 @@ async function connectServer(transport, options = {}) {
     let spinner
     if (primitive.type === 'resource') {
       spinner = createSpinner(`Reading resource ${primitive.value.uri}...`)
-      result = await client.readResource({ uri: primitive.value.uri }).catch((err) => {
+      result = await client.readResource({ uri: primitive.value.uri }, requestOptions).catch((err) => {
         spinner.error(err.message)
         spinner = undefined
       })
@@ -118,7 +170,7 @@ async function connectServer(transport, options = {}) {
       const expanded = await populateURITemplateParts(primitive.value.uriTemplate)
       if (expanded !== null) {
         spinner = createSpinner(`Reading resource ${expanded}...`)
-        result = await client.readResource({ uri: expanded }).catch((err) => {
+        result = await client.readResource({ uri: expanded }, requestOptions).catch((err) => {
           spinner.error(err.message)
           spinner = undefined
         })
@@ -128,14 +180,14 @@ async function connectServer(transport, options = {}) {
     } else if (primitive.type === 'tool') {
       const args = await readJSONSchemaInputs(primitive.value.inputSchema)
       spinner = createSpinner(`Using tool ${primitive.value.name}...`)
-      result = await client.callTool({ name: primitive.value.name, arguments: args }).catch((err) => {
+      result = await client.callTool({ name: primitive.value.name, arguments: args }, undefined, requestOptions).catch((err) => {
         spinner.error(err.message)
         spinner = undefined
       })
     } else if (primitive.type === 'prompt') {
       const args = await readPromptArgumentInputs(primitive.value.arguments)
       spinner = createSpinner(`Using prompt ${primitive.value.name}...`)
-      result = await client.getPrompt({ name: primitive.value.name, arguments: args }).catch((err) => {
+      result = await client.getPrompt({ name: primitive.value.name, arguments: args }, requestOptions).catch((err) => {
         spinner.error(err.message)
         spinner = undefined
       })
@@ -186,7 +238,7 @@ export async function runWithCommand(command, args, env, options = {}) {
   }
 }
 
-export async function runWithConfigNonInteractive(configPath, serverName, command, target, argsString) {
+export async function runWithConfigNonInteractive(configPath, serverName, command, target, argsString, options = {}) {
   try {
     const defaultConfigFile = getClaudeConfigPath()
     const config = await readConfig(configPath || defaultConfigFile, { silent: true })
@@ -199,13 +251,10 @@ export async function runWithConfigNonInteractive(configPath, serverName, comman
       throw new Error(`Server '${serverName}' not found in config`)
     }
 
-    if (serverConfig.env) {
-      serverConfig.env = { ...serverConfig.env, PATH: process.env.PATH }
-    }
-
-    const transport = new StdioClientTransport(serverConfig)
+    const requestOptions = resolveRequestOptions(options, serverConfig)
+    const transport = createTransportFromConfig(serverConfig)
     const client = await createClient()
-    await client.connect(transport)
+    await client.connect(transport, requestOptions)
 
     let result
     let args = {}
@@ -219,11 +268,11 @@ export async function runWithConfigNonInteractive(configPath, serverName, comman
     }
 
     if (command === 'call-tool') {
-      result = await client.callTool({ name: target, arguments: args })
+      result = await client.callTool({ name: target, arguments: args }, undefined, requestOptions)
     } else if (command === 'read-resource') {
-      result = await client.readResource({ uri: target })
+      result = await client.readResource({ uri: target }, requestOptions)
     } else if (command === 'get-prompt') {
-      result = await client.getPrompt({ name: target, arguments: args })
+      result = await client.getPrompt({ name: target, arguments: args }, requestOptions)
     }
 
     await client.close()
@@ -242,12 +291,20 @@ export async function runWithConfig(configPath, options = {}) {
   }
   const server = await pickServer(config)
   const serverConfig = config.mcpServers[server]
-  if (serverConfig.env) {
-    serverConfig.env = { ...serverConfig.env, PATH: process.env.PATH }
+  const mergedOptions = { ...options, timeout: options.timeout ?? serverConfig.timeout }
+
+  if (serverConfig.url) {
+    await connectRemoteServer(
+      serverConfig.url,
+      (authProvider) => createTransportFromConfig(serverConfig, authProvider),
+      mergedOptions,
+    )
+    return
   }
-  const transport = new StdioClientTransport(serverConfig)
+
+  const transport = createTransportFromConfig(serverConfig)
   try {
-    await connectServer(transport, options)
+    await connectServer(transport, mergedOptions)
   } finally {
     await transport.close()
   }
